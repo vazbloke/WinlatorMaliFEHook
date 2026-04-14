@@ -13,14 +13,13 @@ import android.os.Environment
 class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName == "com.winlator" || 
-                         lpparam.packageName == "com.antutu.ABenchmark" || 
-                         lpparam.packageName == "com.antutu.ABenchMark"
+        val isWinlator = lpparam.packageName == "com.antutu.ABenchMark"
 
         if (!isWinlator) return
 
         XposedBridge.log("Winlator Hook: Active for package ${lpparam.packageName}")
 
+        // 1. The Launch Hook
         try {
             XposedHelpers.findAndHookMethod(
                 "com.winlator.MainActivity",
@@ -34,7 +33,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
                         if (incomingIntent.hasExtra("frontend_desktop_path")) {
                             val desktopFilePath = incomingIntent.getStringExtra("frontend_desktop_path")
-                            XposedBridge.log("Frontend trigger! Reading .desktop file at: $desktopFilePath")
+                            XposedBridge.log("FE Hook: Frontend trigger! Reading .desktop file at: [$desktopFilePath]")
 
                             if (desktopFilePath != null) {
                                 processDesktopFileAndLaunch(activity, desktopFilePath)
@@ -50,38 +49,51 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
             XposedBridge.log("Winlator Hook Error (MainActivity): ${e.message}")
         }
 
+        // 2. The Auto-Quit Hook (Intercepting the private exit method)
         try {
             XposedHelpers.findAndHookMethod(
                 "com.winlator.XServerDisplayActivity",
                 lpparam.classLoader,
-                "exit", // Hooking the private exit routine instead of onDestroy
+                "exit",
                 object : XC_MethodHook() {
                     override fun beforeHookedMethod(param: MethodHookParam) {
                         val activity = param.thisObject as Activity
                         val intent = activity.intent ?: return
 
                         if (intent.getBooleanExtra("frontend_auto_quit", false)) {
-                            android.widget.Toast.makeText(activity, "FE Hook: Auto-quitting to frontend", android.widget.Toast.LENGTH_SHORT).show()
+                            XposedBridge.log("FE Hook: Intercepted background exit() call. Initiating UI thread shutdown.")
 
-                            // 1. Manually stop Winlator's background services gracefully
-                            try {
-                                val winHandler = XposedHelpers.getObjectField(activity, "winHandler")
-                                XposedHelpers.callMethod(winHandler, "stop")
-
-                                val environment = XposedHelpers.getObjectField(activity, "environment")
-                                if (environment != null) {
-                                    XposedHelpers.callMethod(environment, "stopEnvironmentComponents")
-                                }
-                            } catch (e: Exception) {
-                                XposedBridge.log("WinlatorFE: Cleanup skipped - ${e.message}")
-                            }
-
-                            // 2. Kill the app and return to frontend
-                            activity.finishAffinity()
-                            System.exit(0)
-
-                            // 3. Tell Xposed to completely skip Winlator's original exit() code
+                            // Instantly cancel Winlator's original exit method (prevents the restart loop)
                             param.result = null
+
+                            // Push all UI and cleanup actions to the Main Thread
+                            activity.runOnUiThread {
+                                try {
+//                                    android.widget.Toast.makeText(activity, "FE Hook: Returning to Frontend...", android.widget.Toast.LENGTH_SHORT).show()
+
+                                    // Gracefully stop audio and X11 servers
+                                    val winHandler = XposedHelpers.getObjectField(activity, "winHandler")
+                                    XposedHelpers.callMethod(winHandler, "stop")
+
+                                    val environment = XposedHelpers.getObjectField(activity, "environment")
+                                    if (environment != null) {
+                                        XposedHelpers.callMethod(environment, "stopEnvironmentComponents")
+                                    }
+                                } catch (e: Exception) {
+                                    XposedBridge.log("WinlatorFE: Cleanup skipped - ${e.message}")
+                                }
+
+                                // Close the Activity stack properly so Android drops you back into Retrohrai
+                                activity.finishAffinity()
+
+                                // The delayed Nuclear Option
+                                Thread {
+                                    try {
+                                        Thread.sleep(500)
+                                        System.exit(0)
+                                    } catch (e: Exception) {}
+                                }.start()
+                            }
                         }
                     }
                 }
@@ -90,30 +102,31 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
             XposedBridge.log("Winlator Hook Error (XServerDisplayActivity exit): ${e.message}")
         }
 
-        try {
-            XposedHelpers.findAndHookMethod(
-                "com.winlator.XServerDisplayActivity",
-                lpparam.classLoader,
-                "onCreate",
-                android.os.Bundle::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val activity = param.thisObject
-                            val inputControlsView = XposedHelpers.getObjectField(activity, "inputControlsView")
-                            if (inputControlsView != null) {
-                                XposedHelpers.callMethod(inputControlsView, "setShowTouchscreenControls", false)
-                                XposedBridge.log("Successfully hid touch controls.")
-                            }
-                        } catch (e: Exception) {
-                            XposedBridge.log("Failed to hide touch controls: ${e.message}")
-                        }
-                    }
-                }
-            )
-        } catch (e: Throwable) {
-            XposedBridge.log("Winlator Hook Error (XServerDisplayActivity onCreate): ${e.message}")
-        }
+        // 3. The Touch Controls Hider Hook
+//        try {
+//            XposedHelpers.findAndHookMethod(
+//                "com.winlator.XServerDisplayActivity",
+//                lpparam.classLoader,
+//                "onCreate",
+//                android.os.Bundle::class.java,
+//                object : XC_MethodHook() {
+//                    override fun afterHookedMethod(param: MethodHookParam) {
+//                        try {
+//                            val activity = param.thisObject
+//                            val inputControlsView = XposedHelpers.getObjectField(activity, "inputControlsView")
+//                            if (inputControlsView != null) {
+//                                XposedHelpers.callMethod(inputControlsView, "setShowTouchscreenControls", false)
+//                                XposedBridge.log("Successfully hid touch controls.")
+//                            }
+//                        } catch (e: Exception) {
+//                            XposedBridge.log("Failed to hide touch controls: ${e.message}")
+//                        }
+//                    }
+//                }
+//            )
+//        } catch (e: Throwable) {
+//            XposedBridge.log("Winlator Hook Error (XServerDisplayActivity onCreate): ${e.message}")
+//        }
     }
 
     private fun processDesktopFileAndLaunch(activity: Activity, filePath: String) {
@@ -135,13 +148,10 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
                 }
             }
 
-            // PHYSICAL PROOF: If you see this Toast on screen, the hook is 100% alive and working.
-            android.widget.Toast.makeText(activity, "FE Hook: Launching Container $containerId", android.widget.Toast.LENGTH_SHORT).show()
+//            android.widget.Toast.makeText(activity, "FE Hook: Launching Container $containerId", android.widget.Toast.LENGTH_SHORT).show()
 
             // Fire the internal Winlator Intent
             val runIntent = Intent()
-
-            // CRITICAL FIX: Use activity.packageName so it dynamically targets AnTuTu
             runIntent.setClassName(activity.packageName, "com.winlator.XServerDisplayActivity")
 
             runIntent.putExtra("container_id", containerId)
@@ -154,7 +164,6 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
             activity.startActivity(runIntent)
 
         } catch (e: Exception) {
-            // If it crashes again, the error will literally pop up on your screen
             android.widget.Toast.makeText(activity, "FE Hook CRASH: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
         }
     }
@@ -162,9 +171,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
 class WinlatorShortcutExportHook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName == "com.winlator" || 
-                         lpparam.packageName == "com.antutu.ABenchmark" || 
-                         lpparam.packageName == "com.antutu.ABenchMark"
+        val isWinlator = lpparam.packageName == "com.antutu.ABenchMark"
 
         if (!isWinlator) return
 
