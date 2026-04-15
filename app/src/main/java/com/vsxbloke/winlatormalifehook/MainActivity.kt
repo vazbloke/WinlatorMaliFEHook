@@ -15,7 +15,7 @@ class MainActivity : AppCompatActivity() {
             gravity = Gravity.CENTER
             setPadding(40, 40, 40, 40)
         }
-        
+
         setContentView(textView)
     }
 }

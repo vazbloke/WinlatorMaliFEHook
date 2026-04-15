@@ -10,6 +10,8 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import java.io.File
 import android.os.Environment
 
+//#TODO
+// Have it rewrite the shortcuts every time. Cos if the control profiles change it won't reflect
 class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
@@ -102,31 +104,96 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
             XposedBridge.log("Winlator Hook Error (XServerDisplayActivity exit): ${e.message}")
         }
 
-        // 3. The Touch Controls Hider Hook
-//        try {
-//            XposedHelpers.findAndHookMethod(
-//                "com.winlator.XServerDisplayActivity",
-//                lpparam.classLoader,
-//                "onCreate",
-//                android.os.Bundle::class.java,
-//                object : XC_MethodHook() {
-//                    override fun afterHookedMethod(param: MethodHookParam) {
-//                        try {
-//                            val activity = param.thisObject
-//                            val inputControlsView = XposedHelpers.getObjectField(activity, "inputControlsView")
-//                            if (inputControlsView != null) {
-//                                XposedHelpers.callMethod(inputControlsView, "setShowTouchscreenControls", false)
-//                                XposedBridge.log("Successfully hid touch controls.")
-//                            }
-//                        } catch (e: Exception) {
-//                            XposedBridge.log("Failed to hide touch controls: ${e.message}")
-//                        }
-//                    }
-//                }
-//            )
-//        } catch (e: Throwable) {
-//            XposedBridge.log("Winlator Hook Error (XServerDisplayActivity onCreate): ${e.message}")
-//        }
+        // 3. The Touch Controls Hider Hook & Settings Injection
+        try {
+            // Inject into Settings UI
+            XposedHelpers.findAndHookMethod(
+                "com.winlator.SettingsFragment",
+                lpparam.classLoader,
+                "onCreateView",
+                android.view.LayoutInflater::class.java,
+                android.view.ViewGroup::class.java,
+                android.os.Bundle::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        val view = param.result as? android.view.View ?: return
+                        val context = view.context
+
+                        // Find the main LinearLayout inside the ScrollView
+                        // In settings_fragment.xml, it's the only child of the ScrollView
+                        val scrollView = (view as? android.view.ViewGroup)?.getChildAt(0) as? android.widget.ScrollView
+                        val mainLayout = scrollView?.getChildAt(0) as? android.widget.LinearLayout ?: return
+
+                        val prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
+
+                        val checkBox = android.widget.CheckBox(context).apply {
+                            text = "Show touch screen controls by default"
+                            isChecked = prefs.getBoolean("show_touch_controls", true)
+                            setOnCheckedChangeListener { _, isChecked ->
+                                prefs.edit().putBoolean("show_touch_controls", isChecked).apply()
+                            }
+                            val params = android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            params.setMargins(0, 16, 0, 0)
+                            layoutParams = params
+                        }
+
+                        val description = android.widget.TextView(context).apply {
+                            text = "If unchecked, the controls will function normally, just visually hidden"
+                            textSize = 12f
+                            alpha = 0.6f
+                            val params = android.widget.LinearLayout.LayoutParams(
+                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
+                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
+                            )
+                            params.setMargins(32, 0, 0, 16)
+                            layoutParams = params
+                        }
+
+                        // Add it to the end of the first section (Mouse) or just at the top of the main layout
+                        // Let's add it to the first FieldSet we find
+                        val firstFieldSet = mainLayout.getChildAt(0) as? android.view.ViewGroup
+                        val innerLayout = firstFieldSet?.getChildAt(0) as? android.widget.LinearLayout
+                        if (innerLayout != null) {
+                            innerLayout.addView(checkBox)
+                            innerLayout.addView(description)
+                        } else {
+                            mainLayout.addView(checkBox, 0)
+                            mainLayout.addView(description, 1)
+                        }
+                    }
+                }
+            )
+
+            // Honor the setting in XServerDisplayActivity
+            XposedHelpers.findAndHookMethod(
+                "com.winlator.XServerDisplayActivity",
+                lpparam.classLoader,
+                "onCreate",
+                android.os.Bundle::class.java,
+                object : XC_MethodHook() {
+                    override fun afterHookedMethod(param: MethodHookParam) {
+                        try {
+                            val activity = param.thisObject as Activity
+                            val prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
+                            val shouldShow = prefs.getBoolean("show_touch_controls", true)
+
+                            val inputControlsView = XposedHelpers.getObjectField(activity, "inputControlsView")
+                            if (inputControlsView != null) {
+                                XposedHelpers.callMethod(inputControlsView, "setShowTouchscreenControls", shouldShow)
+                                XposedBridge.log("FE Hook: Touch controls visibility set to ${shouldShow}")
+                            }
+                        } catch (e: Exception) {
+                            XposedBridge.log("Failed to handle touch controls: ${e.message}")
+                        }
+                    }
+                }
+            )
+        } catch (e: Throwable) {
+            XposedBridge.log("Winlator Hook Error (Settings/Touch): ${e.message}")
+        }
     }
 
     private fun processDesktopFileAndLaunch(activity: Activity, filePath: String) {
@@ -200,7 +267,8 @@ class WinlatorShortcutExportHook : IXposedHookLoadPackage {
     }
 
     private fun exportShortcutForFrontend(originalFile: File, containerId: Int, exportDir: File) {
-        val exportedFile = File(exportDir, originalFile.name)
+        val exportedFileName = "${originalFile.nameWithoutExtension}-$containerId.desktop"
+        val exportedFile = File(exportDir, exportedFileName)
         if (exportedFile.exists()) return
         try {
             val lines = originalFile.readLines().toMutableList()
