@@ -23,6 +23,6 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "WinlatorMali FE Hook"
+rootProject.name = "WinlatorQoL"
 include(":app")
  

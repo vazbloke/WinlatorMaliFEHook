@@ -2,258 +2,205 @@ package com.vazbloke.winlatorqol
 
 import android.app.Activity
 import android.content.Intent
+import android.os.Bundle
+import android.os.Environment
+import android.preference.PreferenceManager
+import android.view.View
+import android.view.ViewGroup
+import android.widget.CheckBox
+import android.widget.LinearLayout
+import android.widget.ScrollView
+import android.widget.TextView
+import android.widget.Toast
 import de.robv.android.xposed.IXposedHookLoadPackage
 import de.robv.android.xposed.XC_MethodHook
-import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
+import java.io.BufferedReader
 import java.io.File
-import android.os.Environment
+import java.io.InputStreamReader
 
+class WinlatorQoLModule : IXposedHookLoadPackage {
 
-//#TODO
-// Have it rewrite the shortcuts every time. Cos if the control profiles change it won't reflect
-class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
+    companion object {
+        var activeContainerActivity: java.lang.ref.WeakReference<Activity>? = null
+        var autoQuitArmed = false
+    }
 
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName in listOf("com.winlator", "com.antutu.ABenchMark")
+        if (lpparam.packageName !in listOf("com.winlator", "com.antutu.ABenchMark")) return
 
-        if (!isWinlator) return
-
-        XposedBridge.log("WinlatorQoL Hook: Active for package ${lpparam.packageName}")
-
-        // 1. The Launch Hook
-        try {
-            XposedHelpers.findAndHookMethod(
-                "com.winlator.MainActivity",
-                lpparam.classLoader,
-                "onCreate",
-                android.os.Bundle::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val activity = param.thisObject as Activity
-                        val incomingIntent = activity.intent ?: return
-
-                        if (incomingIntent.hasExtra("frontend_desktop_path")) {
-                            val desktopFilePath = incomingIntent.getStringExtra("frontend_desktop_path")
-                            XposedBridge.log("FE Hook: Frontend trigger! Reading .desktop file at: [$desktopFilePath]")
-
-                            if (desktopFilePath != null) {
-                                processDesktopFileAndLaunch(activity, desktopFilePath)
-                            }
-
-                            incomingIntent.removeExtra("frontend_desktop_path")
-                            activity.intent = incomingIntent
-                        }
-                    }
+        // =========================================================
+        // 1. Launch Hook
+        // =========================================================
+        XposedHelpers.findAndHookMethod("com.winlator.MainActivity", lpparam.classLoader, "onCreate", Bundle::class.java, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val activity = param.thisObject as Activity
+                val intent = activity.intent ?: return
+                intent.getStringExtra("frontend_desktop_path")?.let { path ->
+                    processDesktopFileAndLaunch(activity, path)
+                    intent.removeExtra("frontend_desktop_path")
+                    activity.intent = intent
                 }
-            )
-        } catch (e: Throwable) {
-            XposedBridge.log("WinlatorQoL Hook Error (MainActivity): ${e.message}")
-        }
+            }
+        })
 
-        // 2. The Auto-Quit Hook (Intercepting the private exit method)
-        try {
-            XposedHelpers.findAndHookMethod(
-                "com.winlator.XServerDisplayActivity",
-                lpparam.classLoader,
-                "exit",
-                object : XC_MethodHook() {
-                    override fun beforeHookedMethod(param: MethodHookParam) {
-                        val activity = param.thisObject as Activity
-                        val intent = activity.intent ?: return
-
-                        if (intent.getBooleanExtra("frontend_auto_quit", false)) {
-                            XposedBridge.log("WinlatorQoL Hook: Intercepted background exit() call. Initiating UI thread shutdown.")
-
-                            // Instantly cancel Winlator's original exit method (prevents the restart loop)
-                            param.result = null
-
-                            // Push all UI and cleanup actions to the Main Thread
-                            activity.runOnUiThread {
-                                try {
-//                                    android.widget.Toast.makeText(activity, "FE Hook: Returning to Frontend...", android.widget.Toast.LENGTH_SHORT).show()
-
-                                    // Gracefully stop audio and X11 servers
-                                    val winHandler = XposedHelpers.getObjectField(activity, "winHandler")
-                                    XposedHelpers.callMethod(winHandler, "stop")
-
-                                    val environment = XposedHelpers.getObjectField(activity, "environment")
-                                    if (environment != null) {
-                                        XposedHelpers.callMethod(environment, "stopEnvironmentComponents")
-                                    }
-                                } catch (e: Exception) {
-                                    XposedBridge.log("WinlatorQoL: Cleanup skipped - ${e.message}")
-                                }
-
-                                // Close the Activity stack properly so Android drops you back into Retrohrai
-                                activity.finishAffinity()
-
-                                // The delayed Nuclear Option
-                                Thread {
-                                    try {
-                                        Thread.sleep(500)
-                                        System.exit(0)
-                                    } catch (e: Exception) {}
-                                }.start()
-                            }
-                        }
-                    }
+        // =========================================================
+        // 2. Auto-Quit Arming
+        // =========================================================
+        XposedHelpers.findAndHookMethod("com.winlator.XServerDisplayActivity", lpparam.classLoader, "onCreate", Bundle::class.java, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val activity = param.thisObject as Activity
+                if (activity.intent?.getBooleanExtra("frontend_auto_quit", false) == true) {
+                    activeContainerActivity = java.lang.ref.WeakReference(activity)
+                    autoQuitArmed = true
+                    startNativeHeartbeatMonitor(activity.intent.getStringExtra("frontend_target_exe") ?: "wineserver")
                 }
-            )
-        } catch (e: Throwable) {
-            XposedBridge.log("Winlator Hook Error (XServerDisplayActivity exit): ${e.message}")
-        }
+            }
+        })
 
-        // 3. The Touch Controls Hider Hook & Settings Injection
-        try {
-            // Inject into Settings UI
-            XposedHelpers.findAndHookMethod(
-                "com.winlator.SettingsFragment",
-                lpparam.classLoader,
-                "onCreateView",
-                android.view.LayoutInflater::class.java,
-                android.view.ViewGroup::class.java,
-                android.os.Bundle::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        val view = param.result as? android.view.View ?: return
-                        val context = view.context
+        // =========================================================
+        // 3. UI Settings Injection
+        // =========================================================
+        XposedHelpers.findAndHookMethod("com.winlator.SettingsFragment", lpparam.classLoader, "onCreateView", android.view.LayoutInflater::class.java, ViewGroup::class.java, Bundle::class.java, object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                val view = param.result as? View ?: return
+                val ctx = view.context
+                val mainLayout = ((view as? ViewGroup)?.getChildAt(0) as? ScrollView)?.getChildAt(0) as? LinearLayout ?: return
 
-                        // Find the main LinearLayout inside the ScrollView
-                        // In settings_fragment.xml, it's the only child of the ScrollView
-                        val scrollView = (view as? android.view.ViewGroup)?.getChildAt(0) as? android.widget.ScrollView
-                        val mainLayout = scrollView?.getChildAt(0) as? android.widget.LinearLayout ?: return
-
-                        val prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(context)
-
-                        val checkBox = android.widget.CheckBox(context).apply {
-                            text = "Show touch screen controls by default"
-                            isChecked = prefs.getBoolean("show_touch_controls", true)
-                            setOnCheckedChangeListener { _, isChecked ->
-                                prefs.edit().putBoolean("show_touch_controls", isChecked).apply()
-                            }
-                            val params = android.widget.LinearLayout.LayoutParams(
-                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-                            )
-                            params.setMargins(0, 16, 0, 0)
-                            layoutParams = params
-                        }
-
-                        val description = android.widget.TextView(context).apply {
-                            text = "If unchecked, the controls will function normally, just visually hidden"
-                            textSize = 12f
-                            alpha = 0.6f
-                            val params = android.widget.LinearLayout.LayoutParams(
-                                android.widget.LinearLayout.LayoutParams.MATCH_PARENT,
-                                android.widget.LinearLayout.LayoutParams.WRAP_CONTENT
-                            )
-                            params.setMargins(32, 0, 0, 16)
-                            layoutParams = params
-                        }
-
-                        // Add it to the end of the first section (Mouse) or just at the top of the main layout
-                        // Let's add it to the first FieldSet we find
-                        val firstFieldSet = mainLayout.getChildAt(0) as? android.view.ViewGroup
-                        val innerLayout = firstFieldSet?.getChildAt(0) as? android.widget.LinearLayout
-                        if (innerLayout != null) {
-                            innerLayout.addView(checkBox)
-                            innerLayout.addView(description)
-                        } else {
-                            mainLayout.addView(checkBox, 0)
-                            mainLayout.addView(description, 1)
-                        }
-                    }
+                val prefs = PreferenceManager.getDefaultSharedPreferences(ctx)
+                val cb = CheckBox(ctx).apply {
+                    text = "Show touch screen controls by default"
+                    isChecked = prefs.getBoolean("show_touch_controls", true)
+                    setOnCheckedChangeListener { _, isC -> prefs.edit().putBoolean("show_touch_controls", isC).apply() }
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { topMargin = 16 }
                 }
-            )
+                val desc = TextView(ctx).apply {
+                    text = "If unchecked, controls function normally, just visually hidden"
+                    textSize = 12f
+                    alpha = 0.6f
+                    layoutParams = LinearLayout.LayoutParams(-1, -2).apply { setMargins(32, 0, 0, 16) }
+                }
 
-            // Honor the setting in XServerDisplayActivity
-        } catch (e: Throwable) {
-            XposedBridge.log("WinlatorQoL Hook Error (Settings): ${e.message}")
-        }
+                val innerLayout = (mainLayout.getChildAt(0) as? ViewGroup)?.getChildAt(0) as? LinearLayout
+                if (innerLayout != null) { innerLayout.addView(cb); innerLayout.addView(desc) }
+                else { mainLayout.addView(cb, 0); mainLayout.addView(desc, 1) }
+            }
+        })
+
+        // =========================================================
+        // 4. Shortcut Sync (Bulk & Live)
+        // =========================================================
+        XposedHelpers.findAndHookMethod("com.winlator.container.ContainerManager", lpparam.classLoader, "loadShortcuts", object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                (param.result as? ArrayList<*>)?.forEach { exportShortcut(it) }
+            }
+        })
+
+        XposedHelpers.findAndHookMethod("com.winlator.container.Shortcut", lpparam.classLoader, "saveData", object : XC_MethodHook() {
+            override fun afterHookedMethod(param: MethodHookParam) {
+                exportShortcut(param.thisObject)
+            }
+        })
+    }
+
+    // =========================================================
+    // HELPER METHODS
+    // =========================================================
+
+    private fun exportShortcut(shortcutObj: Any) {
+        try {
+            val originalFile = XposedHelpers.getObjectField(shortcutObj, "file") as File
+            if (originalFile.isDirectory || !originalFile.name.endsWith(".desktop")) return
+            val containerId = XposedHelpers.getIntField(XposedHelpers.getObjectField(shortcutObj, "container"), "id")
+
+            val exportDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/FrontendShortcuts")
+            if (!exportDir.exists()) exportDir.mkdirs()
+
+            val exportedFile = File(exportDir, "${originalFile.nameWithoutExtension}-$containerId.desktop")
+            val lines = originalFile.readLines().toMutableList()
+
+            val idIdx = lines.indexOfFirst { it.startsWith("ContainerId=") }
+            if (idIdx != -1) lines[idIdx] = "ContainerId=$containerId" else lines.add("ContainerId=$containerId")
+
+            exportedFile.writeText(lines.joinToString("\n"))
+        } catch (e: Exception) {}
     }
 
     private fun processDesktopFileAndLaunch(activity: Activity, filePath: String) {
-        val desktopFile = File(filePath)
+        val file = File(filePath)
+        if (!file.exists()) { Toast.makeText(activity, "FE Hook Error: Cannot read file", Toast.LENGTH_LONG).show(); return }
 
-        if (!desktopFile.exists() || !desktopFile.canRead()) {
-            android.widget.Toast.makeText(activity, "FE Hook Error: Cannot read .desktop file", android.widget.Toast.LENGTH_LONG).show()
-            return
-        }
+        var containerId = 1
+        var targetExe = "wineserver"
 
-        var containerId = 1 // Default fallback
-
-        try {
-            // Parse the .desktop file JUST to get the Container ID
-            desktopFile.forEachLine { line ->
-                val trimmed = line.trim()
-                if (trimmed.startsWith("ContainerId=")) {
-                    containerId = trimmed.substringAfter("ContainerId=").trim().toIntOrNull() ?: 1
-                }
+        file.forEachLine { line ->
+            val trimmed = line.trim()
+            if (trimmed.startsWith("ContainerId=")) containerId = trimmed.substringAfter("=").toIntOrNull() ?: 1
+            else if (trimmed.startsWith("Exec=")) {
+                Regex("([^\\\\/]+\\.(?:exe|bat|lnk|cmd))", RegexOption.IGNORE_CASE).find(trimmed)?.let { targetExe = it.value }
             }
-
-//            android.widget.Toast.makeText(activity, "FE Hook: Launching Container $containerId", android.widget.Toast.LENGTH_SHORT).show()
-
-            // Fire the internal Winlator Intent
-            val runIntent = Intent()
-            runIntent.setClassName(activity.packageName, "com.winlator.XServerDisplayActivity")
-
-            runIntent.putExtra("container_id", containerId)
-            runIntent.putExtra("shortcut_path", filePath)
-            runIntent.putExtra("frontend_auto_quit", true)
-
-            // Clear the original intent so it doesn't loop if you background the app
-            activity.intent.removeExtra("frontend_desktop_path")
-
-            activity.startActivity(runIntent)
-
-        } catch (e: Exception) {
-            android.widget.Toast.makeText(activity, "FE Hook CRASH: ${e.message}", android.widget.Toast.LENGTH_LONG).show()
         }
+
+        val runIntent = Intent().setClassName(activity.packageName, "com.winlator.XServerDisplayActivity")
+        runIntent.putExtra("container_id", containerId)
+        runIntent.putExtra("shortcut_path", filePath)
+        runIntent.putExtra("frontend_auto_quit", true)
+        runIntent.putExtra("frontend_target_exe", targetExe)
+
+        activity.startActivity(runIntent)
     }
-}
 
-class WinlatorShortcutExportHook : IXposedHookLoadPackage {
-    override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName in listOf("com.winlator", "com.antutu.ABenchMark")
+    private fun startNativeHeartbeatMonitor(targetExe: String) {
+        Thread {
+            try {
+                Thread.sleep(8000) // 8-second delay allows wineboot and initial temp cmd.exe scripts to die naturally
+                var found = false
 
-        if (!isWinlator) return
-
-        try {
-            val containerManagerClass = XposedHelpers.findClass("com.winlator.container.ContainerManager", lpparam.classLoader)
-            XposedBridge.hookAllMethods(containerManagerClass, "loadShortcuts", object : XC_MethodHook() {
-                override fun afterHookedMethod(param: MethodHookParam) {
-                    val shortcuts = param.result as? ArrayList<*> ?: return
-                    val exportDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/FrontendShortcuts")
-                    if (!exportDir.exists()) exportDir.mkdirs()
-
-                    for (shortcutObj in shortcuts) {
-                        try {
-                            val originalFile = XposedHelpers.getObjectField(shortcutObj, "file") as File
-                            if (originalFile.isDirectory || !originalFile.name.endsWith(".desktop")) continue
-                            val containerObj = XposedHelpers.getObjectField(shortcutObj, "container")
-                            val containerId = XposedHelpers.getIntField(containerObj, "id")
-                            exportShortcutForFrontend(originalFile, containerId, exportDir)
-                        } catch (e: Exception) {}
-                    }
+                for (i in 0..15) {
+                    if (!autoQuitArmed) return@Thread
+                    if (isProcessRunning(targetExe)) { found = true; break }
+                    Thread.sleep(1000)
                 }
-            })
-        } catch (e: Exception) {
-            XposedBridge.log("Shortcut Hook Error: ${e.message}")
-        }
+
+                if (!found) { triggerUIExit(); return@Thread }
+
+                while (autoQuitArmed && isProcessRunning(targetExe)) {
+                    Thread.sleep(3000)
+                }
+
+                triggerUIExit()
+            } catch (e: Exception) {}
+        }.start()
     }
 
-    private fun exportShortcutForFrontend(originalFile: File, containerId: Int, exportDir: File) {
-        val exportedFileName = "${originalFile.nameWithoutExtension}-$containerId.desktop"
-        val exportedFile = File(exportDir, exportedFileName)
-        if (exportedFile.exists()) return
-        try {
-            val lines = originalFile.readLines().toMutableList()
-            if (lines.none { it.startsWith("ContainerId=") }) lines.add("ContainerId=$containerId")
+    private fun isProcessRunning(targetExe: String): Boolean {
+        // Map .bat and .cmd execution natively to cmd.exe
+        val procName = if (targetExe.endsWith(".bat", true) || targetExe.endsWith(".cmd", true)) "cmd.exe" else targetExe
 
-            // Overwrite even if a file exists, in case something (controlProfile etc) has been updated
-            exportedFile.writeText(lines.joinToString("\n"))
+        // Android's standard 'ps' command truncates process names to 15 characters. This slices the target to match.
+        val searchTarget = if (procName.length > 15) procName.substring(0, 15) else procName
+
+        try {
+            val p = Runtime.getRuntime().exec("ps")
+            val r = BufferedReader(InputStreamReader(p.inputStream))
+            var line: String?
+            while (r.readLine().also { line = it } != null) {
+                if (line!!.contains(searchTarget, ignoreCase = true)) return true
+            }
+            r.close(); p.destroy()
         } catch (e: Exception) {}
+        return false
+    }
+
+    private fun triggerUIExit() {
+        val activity = activeContainerActivity?.get() ?: return
+        if (!activity.isFinishing) {
+            activity.runOnUiThread {
+                try { XposedHelpers.callMethod(XposedHelpers.getObjectField(activity, "winHandler"), "stop") } catch (e: Exception) {}
+                activity.finishAndRemoveTask()
+                autoQuitArmed = false
+            }
+        }
     }
 }

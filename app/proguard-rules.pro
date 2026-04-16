@@ -20,4 +20,4 @@
 # hide the original source file name.
 #-renamesourcefileattribute SourceFile
 
--keep class com.vsxbloke.winlatormalifehook.** { *; }
+-keep class com.vazbloke.winlatorqol.** { *; }

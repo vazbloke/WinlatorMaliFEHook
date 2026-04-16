@@ -3,7 +3,7 @@ plugins {
 }
 
 android {
-    namespace = "com.vsxbloke.winlatormalifehook"
+    namespace = "com.vazbloke.winlatorqol"
     compileSdk {
         version = release(36) {
             minorApiLevel = 1
@@ -11,7 +11,7 @@ android {
     }
 
     defaultConfig {
-        applicationId = "com.vsxbloke.winlatormalifehook"
+        applicationId = "com.vazbloke.winlatorqol"
         minSdk = 24
         targetSdk = 36
         versionCode = 1
@@ -27,6 +27,7 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            signingConfig = signingConfigs.getByName("debug")
         }
 
         debug {
