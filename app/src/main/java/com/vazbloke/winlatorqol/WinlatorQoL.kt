@@ -1,4 +1,4 @@
-package com.vsxbloke.winlatormalifehook
+package com.vazbloke.winlatorqol
 
 import android.app.Activity
 import android.content.Intent
@@ -10,16 +10,17 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage.LoadPackageParam
 import java.io.File
 import android.os.Environment
 
+
 //#TODO
 // Have it rewrite the shortcuts every time. Cos if the control profiles change it won't reflect
 class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName == "com.antutu.ABenchMark"
+        val isWinlator = lpparam.packageName in listOf("com.winlator", "com.antutu.ABenchMark")
 
         if (!isWinlator) return
 
-        XposedBridge.log("Winlator Hook: Active for package ${lpparam.packageName}")
+        XposedBridge.log("WinlatorQoL Hook: Active for package ${lpparam.packageName}")
 
         // 1. The Launch Hook
         try {
@@ -48,7 +49,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
                 }
             )
         } catch (e: Throwable) {
-            XposedBridge.log("Winlator Hook Error (MainActivity): ${e.message}")
+            XposedBridge.log("WinlatorQoL Hook Error (MainActivity): ${e.message}")
         }
 
         // 2. The Auto-Quit Hook (Intercepting the private exit method)
@@ -63,7 +64,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
                         val intent = activity.intent ?: return
 
                         if (intent.getBooleanExtra("frontend_auto_quit", false)) {
-                            XposedBridge.log("FE Hook: Intercepted background exit() call. Initiating UI thread shutdown.")
+                            XposedBridge.log("WinlatorQoL Hook: Intercepted background exit() call. Initiating UI thread shutdown.")
 
                             // Instantly cancel Winlator's original exit method (prevents the restart loop)
                             param.result = null
@@ -82,7 +83,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
                                         XposedHelpers.callMethod(environment, "stopEnvironmentComponents")
                                     }
                                 } catch (e: Exception) {
-                                    XposedBridge.log("WinlatorFE: Cleanup skipped - ${e.message}")
+                                    XposedBridge.log("WinlatorQoL: Cleanup skipped - ${e.message}")
                                 }
 
                                 // Close the Activity stack properly so Android drops you back into Retrohrai
@@ -168,31 +169,8 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
             )
 
             // Honor the setting in XServerDisplayActivity
-            XposedHelpers.findAndHookMethod(
-                "com.winlator.XServerDisplayActivity",
-                lpparam.classLoader,
-                "onCreate",
-                android.os.Bundle::class.java,
-                object : XC_MethodHook() {
-                    override fun afterHookedMethod(param: MethodHookParam) {
-                        try {
-                            val activity = param.thisObject as Activity
-                            val prefs = android.preference.PreferenceManager.getDefaultSharedPreferences(activity)
-                            val shouldShow = prefs.getBoolean("show_touch_controls", true)
-
-                            val inputControlsView = XposedHelpers.getObjectField(activity, "inputControlsView")
-                            if (inputControlsView != null) {
-                                XposedHelpers.callMethod(inputControlsView, "setShowTouchscreenControls", shouldShow)
-                                XposedBridge.log("FE Hook: Touch controls visibility set to ${shouldShow}")
-                            }
-                        } catch (e: Exception) {
-                            XposedBridge.log("Failed to handle touch controls: ${e.message}")
-                        }
-                    }
-                }
-            )
         } catch (e: Throwable) {
-            XposedBridge.log("Winlator Hook Error (Settings/Touch): ${e.message}")
+            XposedBridge.log("WinlatorQoL Hook Error (Settings): ${e.message}")
         }
     }
 
@@ -238,7 +216,7 @@ class WinlatorDesktopLaunchHook : IXposedHookLoadPackage {
 
 class WinlatorShortcutExportHook : IXposedHookLoadPackage {
     override fun handleLoadPackage(lpparam: LoadPackageParam) {
-        val isWinlator = lpparam.packageName == "com.antutu.ABenchMark"
+        val isWinlator = lpparam.packageName in listOf("com.winlator", "com.antutu.ABenchMark")
 
         if (!isWinlator) return
 
@@ -247,7 +225,7 @@ class WinlatorShortcutExportHook : IXposedHookLoadPackage {
             XposedBridge.hookAllMethods(containerManagerClass, "loadShortcuts", object : XC_MethodHook() {
                 override fun afterHookedMethod(param: MethodHookParam) {
                     val shortcuts = param.result as? ArrayList<*> ?: return
-                    val exportDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "WinlatorMali/FrontendShortcuts")
+                    val exportDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/FrontendShortcuts")
                     if (!exportDir.exists()) exportDir.mkdirs()
 
                     for (shortcutObj in shortcuts) {
@@ -273,6 +251,8 @@ class WinlatorShortcutExportHook : IXposedHookLoadPackage {
         try {
             val lines = originalFile.readLines().toMutableList()
             if (lines.none { it.startsWith("ContainerId=") }) lines.add("ContainerId=$containerId")
+
+            // Overwrite even if a file exists, in case something (controlProfile etc) has been updated
             exportedFile.writeText(lines.joinToString("\n"))
         } catch (e: Exception) {}
     }
