@@ -135,7 +135,7 @@ class WinlatorQoLModule : IXposedHookLoadPackage {
         if (isSyncing) return
         isSyncing = true
 
-        Thread {
+        Thread(Runnable {
             try {
                 // 1. Create our OWN temporary ContainerManager.
                 // This synchronously reads the filesystem instantly, bypassing all UI timing issues.
@@ -147,7 +147,7 @@ class WinlatorQoLModule : IXposedHookLoadPackage {
 
                 if (containers == null || containers.isEmpty()) {
                     XposedBridge.log("WinlatorQoL: No containers found in the system to sync.")
-                    return@Thread
+                    return@Runnable
                 }
 
                 val exportDir = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "Winlator/FrontendShortcuts")
@@ -192,7 +192,7 @@ class WinlatorQoLModule : IXposedHookLoadPackage {
             } finally {
                 isSyncing = false
             }
-        }.start()
+        }).start()
     }
     private fun exportShortcut(shortcutObj: Any) {
         try {
@@ -231,21 +231,48 @@ class WinlatorQoLModule : IXposedHookLoadPackage {
     }
 
     private fun startNativeHeartbeatMonitor(targetExe: String) {
-        Thread {
+        Thread(Runnable {
             try {
-                Thread.sleep(8000)
-                var found = false
                 val searchTarget = if (targetExe.length > 15) targetExe.substring(0, 15) else targetExe
-                for (i in 0..15) {
-                    if (!autoQuitArmed) return@Thread
-                    if (isProcessRunning(searchTarget)) { found = true; break }
+                var hasStarted = false
+
+                // 1. Initial 15s window (1s poll)
+                for (i in 0 until 15) {
+                    if (!autoQuitArmed) return@Runnable // Stop monitor if unarmed
+                    
+                    val running = isProcessRunning(searchTarget)
+                    if (running) {
+                        hasStarted = true
+                    } else if (hasStarted) {
+                        // Was running, now stopped
+                        XposedBridge.log("WinlatorQoL: $targetExe stopped during startup. Exiting UI.")
+                        triggerUIExit()
+                        return@Runnable
+                    }
                     Thread.sleep(1000)
                 }
-                if (!found) { triggerUIExit(); return@Thread }
-                while (autoQuitArmed && isProcessRunning(searchTarget)) { Thread.sleep(3000) }
+
+                // 2. If it never started in 15s window
+                if (!hasStarted) {
+                    XposedBridge.log("WinlatorQoL: $targetExe never detected. Exiting UI.")
+                    triggerUIExit()
+                    return@Runnable
+                }
+
+                // 3. Main monitoring loop (3s poll)
+                while (autoQuitArmed) {
+                    Thread.sleep(3000)
+                    if (!autoQuitArmed) return@Runnable
+                    if (!isProcessRunning(searchTarget)) {
+                        XposedBridge.log("WinlatorQoL: $targetExe is no longer running. Exiting UI.")
                 triggerUIExit()
-            } catch (e: Exception) {}
-        }.start()
+                        return@Runnable
+                    }
+                }
+            } catch (e: Exception) {
+                XposedBridge.log("WinlatorQoL: Heartbeat monitor error: ${e.message}")
+            }
+        }).start()
     }
 
     private fun isProcessRunning(target: String): Boolean {
